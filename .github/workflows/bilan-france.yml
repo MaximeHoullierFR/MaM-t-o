@@ -1,0 +1,115 @@
+# Refait chaque jour le bilan France et régions de l'application Ma Météo, et le publie sur la branche `donnees`
+# de ce dépôt, où l'application le lit. Le calcul (outil/bilan-france.mjs) et ses entrées (outil/entrees.json)
+# viennent du dépôt de l'application (npm run france:kit), comme ce fichier : ne pas les modifier ici.
+name: Bilan France et régions
+
+on:
+  schedule:
+    # Les relevés de la veille arrivent sur data.gouv.fr dans la matinée ; le second passage rattrape un retard.
+    - cron: "15 9,15 * * *"
+  # Un nouveau kit est essayé tout de suite.
+  push:
+    branches: [main]
+    paths: ["outil/**", ".github/workflows/bilan-france.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: bilan-france
+  cancel-in-progress: false
+
+env:
+  DATA_BRANCH: donnees
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Refaire le bilan depuis data.gouv.fr
+        run: node outil/bilan-france.mjs --inputs outil/entrees.json --out "$RUNNER_TEMP/france-summary.json"
+
+      - name: Publier sur la branche donnees si le bilan a changé
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          summary="$RUNNER_TEMP/france-summary.json"
+          last_day=$(jq -r .lastDay "$summary")
+          remote="https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          work="$RUNNER_TEMP/donnees"
+          git init --quiet "$work"
+          cd "$work"
+          git remote add origin "$remote"
+
+          # La copie publiée : on ne republie que si autre chose que la date du calcul a changé, et jamais pour
+          # un bilan qui s'arrête plus tôt.
+          status=0
+          git ls-remote --exit-code --heads origin "$DATA_BRANCH" > /dev/null || status=$?
+          if [ "$status" -eq 0 ]; then
+            git fetch --quiet --depth 1 origin "$DATA_BRANCH"
+            published="$RUNNER_TEMP/published.json"
+            git show FETCH_HEAD:france-summary.json 2> /dev/null | jq -S 'del(.built)' > "$published" || true
+            if jq -S 'del(.built)' "$summary" | cmp -s - "$published"; then
+              echo "Rien de nouveau : la copie publiée va déjà jusqu'au $last_day."
+              exit 0
+            fi
+            published_day=$(jq -r .lastDay "$published" 2> /dev/null || true)
+            if [[ "$last_day" < "$published_day" ]]; then
+              echo "::warning::Bilan refait jusqu'au $last_day seulement ; la copie publiée, jusqu'au $published_day, est gardée."
+              exit 0
+            fi
+          elif [ "$status" -ne 2 ]; then
+            echo "::error::La branche $DATA_BRANCH n'a pas pu être lue (code $status)."
+            exit 1
+          fi
+
+          # Une seule version, sans historique : la branche reste petite.
+          cp "$summary" france-summary.json
+          cat > README.md <<'EOF'
+          # Données de Ma Météo
+
+          `france-summary.json` : le bilan de la France et des régions depuis le 1er janvier (indicateur thermique
+          national, écart de chaque région à la normale 1991-2020), lu par l'application Ma Météo. Il est refait
+          chaque jour par la tâche de la branche `main` à partir des données climatologiques de base quotidiennes de
+          Météo-France (data.gouv.fr, Licence Ouverte 2.0). Ce ne sont pas les chiffres officiels de Météo-France.
+          EOF
+          git add france-summary.json README.md
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "Bilan jusqu'au $last_day"
+          git push --quiet --force origin "HEAD:$DATA_BRANCH"
+          echo "Publié : bilan jusqu'au $last_day."
+
+      # Un bilan qui n'avance plus veut dire que data.gouv.fr ne publie plus ou a changé ses fichiers : la tâche
+      # échoue, et GitHub prévient par e-mail.
+      - name: Vérifier que le bilan avance
+        run: |
+          last_day=$(jq -r .lastDay "$RUNNER_TEMP/france-summary.json")
+          age=$(( ($(date -u +%s) - $(date -u -d "$last_day" +%s)) / 86400 ))
+          echo "Bilan jusqu'au $last_day, il y a $age jours."
+          if [ "$age" -gt 7 ]; then
+            echo "::error::Le bilan s'arrête au $last_day : vérifier les fichiers de data.gouv.fr."
+            exit 1
+          fi
+
+      # Dans un dépôt public, GitHub suspend une tâche planifiée après 60 jours sans activité dans le dépôt : chaque
+      # passage planifié la réactive.
+      - name: Garder la tâche planifiée active
+        if: github.event_name == 'schedule'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/bilan-france.yml/enable"
