@@ -1,8 +1,23 @@
 // Généré par npm run france:kit depuis le dépôt de l'application Ma Météo (scripts/france-kit.ts) : ne pas
-// modifier ici. Usage : node bilan-france.mjs --inputs entrees.json --out bilan.json [--cache dir]
+// modifier ici. Usage : node bilan-france.mjs --inputs entrees.json --out bilan.json [--previous publie.json]
+// [--cache dir]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
+// src/features/france/domain/years.ts
+/**
+* Le bilan `summary` précédé des années de `past` qu'il n'a pas : celles d'avant sa première année, dans l'ordre.
+* Ses propres années comptent toujours, même quand `past` en a une autre version. Sert à l'application (les années
+* passées de france-history.json) comme à la tâche quotidienne (les années finies de la copie publiée).
+*/
+function withPastYears(summary, past) {
+	const first = summary.years[0].year;
+	const older = past.filter((year) => year.year < first).sort((a, b) => a.year - b.year);
+	return older.length === 0 ? summary : {
+		...summary,
+		years: [...older, ...summary.years]
+	};
+}
 // src/features/forecast/domain/normals.ts
 var DAYS = 366;
 /** Le premier jour de chaque mois dans une année bissextile. */
@@ -315,12 +330,11 @@ var REGION_OF = new Map(Object.entries({
 /** La région d'une station, d'après les deux premiers chiffres de son indicatif ; null hors métropole. */
 var regionOf = (stationId) => REGION_OF.get(stationId.slice(0, 2)) ?? null;
 /**
-* Les relevés d'un fichier quotidien de data.gouv.fr (« Q_75_latest-2025-2026_RR-T-Vent.csv »), pour les stations
-* que `keep` retient. Une valeur douteuse (code qualité 2) compte comme manquante.
+* Le lecteur des lignes d'un fichier quotidien de data.gouv.fr, d'après sa première ligne : il rend les relevés
+* d'une ligne si `keep` retient sa station, null sinon. Une valeur douteuse (code qualité 2) compte comme manquante.
 */
-function parseDailyFile(text, keep) {
-	const lines = text.split(/\r?\n/);
-	const head = lines[0].split(";");
+function dailyLineReader(header, keep) {
+	const head = header.trim().split(";");
 	const at = (name) => {
 		const index = head.indexOf(name);
 		if (index < 0) throw new Error(`colonne ${name} absente du fichier quotidien`);
@@ -333,22 +347,39 @@ function parseDailyFile(text, keep) {
 		tn: [at("TN"), at("QTN")],
 		tx: [at("TX"), at("QTX")]
 	};
-	const stations = /* @__PURE__ */ new Map();
-	for (const line of lines.slice(1)) {
+	return (line) => {
 		const id = line.slice(0, line.indexOf(";"));
-		if (id === "" || !keep(id)) continue;
+		if (id === "" || !keep(id)) return null;
 		const cells = line.split(";");
 		const value = ([column, quality]) => {
 			const text = cells[column]?.trim() ?? "";
 			return text === "" || cells[quality] === "2" ? null : Number(text);
 		};
-		const days = stations.get(id) ?? /* @__PURE__ */ new Map();
-		days.set(cells[date], {
-			tn: value(columns.tn),
-			tx: value(columns.tx),
-			rr: value(columns.rr)
-		});
-		stations.set(id, days);
+		return {
+			id,
+			date: cells[date],
+			readings: {
+				tn: value(columns.tn),
+				tx: value(columns.tx),
+				rr: value(columns.rr)
+			}
+		};
+	};
+}
+/**
+* Les relevés d'un fichier quotidien de data.gouv.fr (« Q_75_latest-2025-2026_RR-T-Vent.csv »), pour les stations
+* que `keep` retient.
+*/
+function parseDailyFile(text, keep) {
+	const lines = text.split(/\r?\n/);
+	const read = dailyLineReader(lines[0], keep);
+	const stations = /* @__PURE__ */ new Map();
+	for (const line of lines.slice(1)) {
+		const day = read(line);
+		if (!day) continue;
+		const days = stations.get(day.id) ?? /* @__PURE__ */ new Map();
+		days.set(day.date, day.readings);
+		stations.set(day.id, days);
 	}
 	return stations;
 }
@@ -468,112 +499,165 @@ async function fetchOk(url) {
 	}
 }
 /**
-* Le bilan : télécharge les relevés quotidiens les plus récents de chaque département (environ 35 Mo, gardés dans
-* `cache` s'il est donné, pour les relancer), puis calcule l'indicateur et les régions. Rend le bilan et une ligne
-* de compte rendu.
+* Les fichiers quotidiens de chaque département de la métropole et de la Corse, par numéro : le plus récent, ou
+* celui de la période `period` (« 1950-2024 »).
 */
-async function summarize(inputs, cache) {
-	if (cache) mkdirSync(cache, { recursive: true });
-	const rowOf = new Map(inputs.rows.map((row) => [row[0], row]));
-	const missing = ITN_STATIONS.filter((id) => !rowOf.has(id));
-	if (missing.length > 0) throw new Error(`stations de l'indicateur sans normales : ${missing.join(", ")}`);
+async function departmentFiles(period) {
 	const dataset = await (await fetchOk(DATASET)).json();
-	const latest = /* @__PURE__ */ new Map();
+	const files = /* @__PURE__ */ new Map();
 	for (const resource of dataset.resources) {
-		const match = /^QUOT_departement_(\d\d)_periode_(\d{4})-(\d{4})_RR-T-Vent$/.exec(resource.title);
+		const match = /^QUOT_departement_(\d\d)_periode_((\d{4})-(\d{4}))_RR-T-Vent$/.exec(resource.title);
 		if (!match || Number(match[1]) > 95) continue;
-		const end = Number(match[3]);
-		if ((latest.get(match[1])?.end ?? 0) < end) latest.set(match[1], {
+		if (period !== void 0 && match[2] !== period) continue;
+		const end = Number(match[4]);
+		if ((files.get(match[1])?.end ?? 0) < end) files.set(match[1], {
 			end,
 			url: resource.url
 		});
 	}
-	if (latest.size < 90) throw new Error(`${latest.size} départements seulement dans les relevés quotidiens`);
-	const keep = (id) => rowOf.has(id) && regionOf(id) !== null;
+	if (files.size < 90) throw new Error(`${files.size} départements seulement dans les relevés quotidiens`);
+	return new Map([...files].sort().map(([department, { url }]) => [department, url]));
+}
+/** Les octets d'un fichier, lus dans `cache` s'il y est, sinon téléchargés (et gardés dans `cache` s'il est donné). */
+async function cachedBytes(url, cache, name) {
+	const file = cache ? join(cache, name) : null;
+	if (file && existsSync(file)) return readFileSync(file);
+	const bytes = Buffer.from(await (await fetchOk(url)).arrayBuffer());
+	if (file) {
+		mkdirSync(cache, { recursive: true });
+		writeFileSync(file, bytes);
+	}
+	return bytes;
+}
+/** Une station, ses normales et ses relevés `days`. */
+function climateOf(model, id, days) {
+	const row = model.rowOf.get(id);
+	const normals = stationNormals(row);
+	return {
+		id,
+		latitude: row[2],
+		longitude: row[3],
+		mean: normals.min.map((min, day) => (min + normals.max[day]) / 2),
+		rain: normals.rain ?? null,
+		days
+	};
+}
+function summaryModel(inputs) {
+	const rowOf = new Map(inputs.rows.map((row) => [row[0], row]));
+	const missing = ITN_STATIONS.filter((id) => !rowOf.has(id));
+	if (missing.length > 0) throw new Error(`stations de l'indicateur sans normales : ${missing.join(", ")}`);
+	const { map } = inputs;
+	return {
+		rowOf,
+		normals: indicatorNormals(ITN_STATIONS.map((id) => climateOf({ rowOf }, id, /* @__PURE__ */ new Map()))),
+		cells: new Map(map.regions.map((region) => [region.code, regionCells(pathRings(region.path), map.width, map.height)]))
+	};
+}
+/** Les stations dont le calcul se sert : celles de la métropole qui ont des normales. */
+var keptStation = (model) => (id) => model.rowOf.has(id) && regionOf(id) !== null;
+var NO_DAYS = /* @__PURE__ */ new Map();
+/** L'indicateur national d'une date, d'après les relevés `days`. */
+function indicatorWith(model, days) {
+	const indicator = ITN_STATIONS.map((id) => climateOf(model, id, days.get(id) ?? NO_DAYS));
+	return (date) => indicatorOn(indicator, model.normals, date);
+}
+/**
+* Une année du bilan, du 1er janvier à `lastDay` (au plus le 31 décembre) : l'indicateur national jour par jour,
+* l'écart de chaque région et celui de la France, d'après les relevés `days` des stations.
+*/
+function summaryYear(model, days, year, lastDay) {
+	const dates = datesOf(year, lastDay);
+	const indicator = indicatorWith(model, days);
+	const gaps = [...days].map(([id, stationDays]) => {
+		const station = climateOf(model, id, stationDays);
+		return {
+			region: regionOf(id),
+			at: project(station.longitude, station.latitude),
+			...stationGap(station, dates)
+		};
+	});
+	const codes = [...model.cells.keys()];
+	const regions = Object.fromEntries(codes.map((code) => [code, areaGap(model.cells.get(code), gaps.filter((gap) => gap.region === code))]));
+	const total = [...model.cells.values()].reduce((sum, list) => sum + list.length, 0);
+	const weighted = (key, digits) => {
+		if (codes.some((code) => regions[code][key] === null)) return null;
+		return round(codes.reduce((sum, code) => sum + regions[code][key] * model.cells.get(code).length, 0) / total, digits);
+	};
+	return {
+		year,
+		from: dates[0],
+		to: dates.at(-1),
+		itn: dates.map((date) => {
+			const value = indicator(date);
+			return value === null ? null : round(value, 2);
+		}),
+		france: {
+			temperature: weighted("temperature", 2),
+			rain: weighted("rain", 1),
+			stations: gaps.filter((gap) => gap.temperature !== null).length,
+			rainStations: gaps.filter((gap) => gap.rain !== null).length
+		},
+		regions
+	};
+}
+/** La source des chiffres, écrite dans le bilan. */
+var SUMMARY_SOURCE = "Météo-France, données climatologiques de base quotidiennes (data.gouv.fr, Licence Ouverte 2.0) ; normales 1991-2020 de l'application";
+/**
+* Les années d'un bilan d'avant (la copie publiée, ou celle de l'application) ; une erreur s'il est illisible :
+* le bilan refait ne doit pas perdre en silence les années que lui seul garde.
+*/
+function previousYears(previous) {
+	const years = previous?.years;
+	const readable = (year) => {
+		const entry = year;
+		return typeof entry?.year === "number" && Array.isArray(entry.itn) && typeof entry.france === "object";
+	};
+	if (!Array.isArray(years) || years.length === 0 || !years.every(readable)) throw new Error("bilan d'avant illisible : ses années finies seraient perdues");
+	return years;
+}
+/**
+* Le bilan : télécharge les relevés quotidiens les plus récents de chaque département (environ 35 Mo, gardés dans
+* `cache` s'il est donné, pour les relancer), puis calcule l'indicateur et les régions. Ces fichiers ne couvrent
+* que l'année en cours et la précédente, et passent à l'année suivante en janvier : le bilan d'avant (`previous`),
+* s'il est donné, lui prête les années finies qu'ils n'ont plus. Rend le bilan et une ligne de compte rendu.
+*/
+async function summarize(inputs, cache, previous) {
+	const model = summaryModel(inputs);
+	const keep = keptStation(model);
 	const days = /* @__PURE__ */ new Map();
-	for (const [department, { url }] of [...latest].sort()) {
-		const file = cache ? join(cache, `Q_${department}.csv.gz`) : null;
-		let bytes;
-		if (file && existsSync(file)) bytes = readFileSync(file);
-		else {
-			bytes = Buffer.from(await (await fetchOk(url)).arrayBuffer());
-			if (file) writeFileSync(file, bytes);
-		}
+	for (const [department, url] of await departmentFiles()) {
+		const bytes = await cachedBytes(url, cache, `Q_${department}.csv.gz`);
 		for (const [id, stationDays] of parseDailyFile(gunzipSync(bytes).toString("utf8"), keep)) days.set(id, stationDays);
 		process.stdout.write(`${department} `);
 	}
 	console.log();
-	const climateOf = (id) => {
-		const row = rowOf.get(id);
-		const normals = stationNormals(row);
-		return {
-			id,
-			latitude: row[2],
-			longitude: row[3],
-			mean: normals.min.map((min, day) => (min + normals.max[day]) / 2),
-			rain: normals.rain ?? null,
-			days: days.get(id) ?? /* @__PURE__ */ new Map()
-		};
-	};
-	const indicator = ITN_STATIONS.map(climateOf);
-	const silent = indicator.filter((station) => station.days.size === 0).map((station) => station.id);
+	const silent = ITN_STATIONS.filter((id) => (days.get(id)?.size ?? 0) === 0);
 	if (silent.length > 0) console.warn(`sans relevés : ${silent.join(", ")}`);
-	const normals = indicatorNormals(indicator);
+	const indicator = indicatorWith(model, days);
 	const allDates = [...new Set([...days.values()].flatMap((stationDays) => [...stationDays.keys()]))].sort();
 	const lastYear = Number(allDates.at(-1).slice(0, 4));
 	const firstYear = Math.max(Number(allDates[0].slice(0, 4)), lastYear - 1);
-	const lastDay = [firstYear, lastYear].flatMap((year, index) => index === 1 && year === firstYear ? [] : datesOf(year, iso(allDates.at(-1)))).findLast((date) => indicatorOn(indicator, normals, date) !== null);
+	const lastDay = [firstYear, lastYear].flatMap((year, index) => index === 1 && year === firstYear ? [] : datesOf(year, iso(allDates.at(-1)))).findLast((date) => indicator(date) !== null);
 	if (!lastDay) throw new Error("aucun jour avec l'indicateur national");
-	const map = inputs.map;
-	const cells = new Map(map.regions.map((region) => [region.code, regionCells(pathRings(region.path), map.width, map.height)]));
-	const climates = [...days.keys()].map(climateOf);
 	const years = [];
-	for (let year = firstYear; year <= Number(lastDay.slice(0, 4)); year++) {
-		const dates = datesOf(year, lastDay);
-		const gaps = climates.map((station) => ({
-			region: regionOf(station.id),
-			at: project(station.longitude, station.latitude),
-			...stationGap(station, dates)
-		}));
-		const regions = Object.fromEntries(map.regions.map((region) => [region.code, areaGap(cells.get(region.code), gaps.filter((gap) => gap.region === region.code))]));
-		const total = [...cells.values()].reduce((sum, list) => sum + list.length, 0);
-		const weighted = (key, digits) => {
-			const known = map.regions.filter((region) => regions[region.code][key] !== null);
-			if (known.length !== map.regions.length) return null;
-			return round(known.reduce((sum, region) => sum + regions[region.code][key] * cells.get(region.code).length, 0) / total, digits);
-		};
-		years.push({
-			year,
-			from: dates[0],
-			to: dates.at(-1),
-			itn: dates.map((date) => {
-				const value = indicatorOn(indicator, normals, date);
-				return value === null ? null : round(value, 2);
-			}),
-			france: {
-				temperature: weighted("temperature", 2),
-				rain: weighted("rain", 1),
-				stations: gaps.filter((gap) => gap.temperature !== null).length,
-				rainStations: gaps.filter((gap) => gap.rain !== null).length
-			},
-			regions
-		});
-	}
-	const data = {
-		source: "Météo-France, données climatologiques de base quotidiennes (data.gouv.fr, Licence Ouverte 2.0) ; normales 1991-2020 de l'application",
+	for (let year = firstYear; year <= Number(lastDay.slice(0, 4)); year++) years.push(summaryYear(model, days, year, lastDay));
+	const computed = {
+		source: SUMMARY_SOURCE,
 		built: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10),
 		lastDay,
-		itnStations: ITN_STATIONS.map((id) => rowOf.get(id)[1]),
-		itnNormals: normals.map((value) => round(value, 2)),
+		itnStations: ITN_STATIONS.map((id) => model.rowOf.get(id)[1]),
+		itnNormals: model.normals.map((value) => round(value, 2)),
 		years
 	};
+	const data = previous === void 0 ? computed : withPastYears(computed, previousYears(previous));
+	const kept = data.years.slice(0, data.years.length - years.length).map((year) => year.year);
 	const latestYear = years.at(-1);
 	const latestDates = datesOf(latestYear.year, lastDay);
-	const itnGaps = latestYear.itn.flatMap((value, index) => value === null ? [] : [value - normals[dayOfYear(latestDates[index])]]);
+	const itnGaps = latestYear.itn.flatMap((value, index) => value === null ? [] : [value - model.normals[dayOfYear(latestDates[index])]]);
 	const itnGap = mean(itnGaps);
 	return {
 		data,
-		report: `Jusqu'au ${lastDay} : indicateur national ${itnGaps.length} jours, écart moyen ${itnGap >= 0 ? "+" : ""}${itnGap.toFixed(2)} °C ; France ${latestYear.france.temperature} °C, ${latestYear.france.rain} % ; ${climates.length} stations`
+		report: `Jusqu'au ${lastDay} : indicateur national ${itnGaps.length} jours, écart moyen ${itnGap >= 0 ? "+" : ""}${itnGap.toFixed(2)} °C ; France ${latestYear.france.temperature} °C, ${latestYear.france.rain} % ; ${days.size} stations` + (kept.length > 0 ? ` ; gardées du bilan d'avant : ${kept.join(", ")}` : "")
 	};
 }
 /** « 20261204 » → « 2026-12-04 ». */
@@ -584,17 +668,19 @@ function iso(date) {
 /**
 * Le point d'entrée du kit de la tâche quotidienne : le même calcul que npm run france:summary, mais avec des
 * entrées données en fichier, pour tourner hors de ce dépôt. npm run france:kit l'assemble en un seul fichier
-* JavaScript, sans dépendance, pour le dépôt public :
+* JavaScript, sans dépendance, pour le dépôt public. `--previous` donne la copie publiée jusque-là, dont le bilan
+* garde les années finies :
 *
-*   node outil/bilan-france.mjs --inputs outil/entrees.json --out bilan.json [--cache dir]
+*   node outil/bilan-france.mjs --inputs outil/entrees.json --out bilan.json [--previous publie.json] [--cache dir]
 */
 var inputs = cliOption("inputs");
 var out = cliOption("out");
 if (!inputs || !out) {
-	console.error("usage : node bilan-france.mjs --inputs entrees.json --out bilan.json [--cache dir]");
+	console.error("usage : node bilan-france.mjs --inputs entrees.json --out bilan.json [--previous publie.json] [--cache dir]");
 	process.exit(2);
 }
-var { data, report } = await summarize(JSON.parse(readFileSync(inputs, "utf8")), cliOption("cache"));
+var previous = cliOption("previous");
+var { data, report } = await summarize(JSON.parse(readFileSync(inputs, "utf8")), cliOption("cache"), previous === void 0 ? void 0 : JSON.parse(readFileSync(previous, "utf8")));
 writeFileSync(out, `${JSON.stringify(data)}\n`);
 console.log(`${report} ; écrit dans ${out}.`);
 export {};

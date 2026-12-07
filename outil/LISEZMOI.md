@@ -10,5 +10,6 @@ l'application (`npm run france:kit`) : ne pas les modifier ici.
 
 Le bilan, publié sur la branche `donnees` : l'indicateur thermique national, moyenne de (minimale + maximale) / 2
 sur 30 stations du même poids, et l'écart de chaque région à la normale depuis le 1er janvier, pondéré par la
-surface. Données : Météo-France, data.gouv.fr, Licence Ouverte 2.0. Ce ne sont pas les chiffres officiels de
-Météo-France.
+surface. Les fichiers de data.gouv.fr ne couvrent que l'année en cours et la précédente : chaque jour, le bilan
+reprend de la copie publiée (`--previous`) les années finies qu'ils n'ont plus, et les garde ainsi depuis 2025.
+Données : Météo-France, data.gouv.fr, Licence Ouverte 2.0. Ce ne sont pas les chiffres officiels de Météo-France.
