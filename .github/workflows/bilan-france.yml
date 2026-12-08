@@ -5,8 +5,10 @@ name: Bilan France et régions
 
 on:
   schedule:
-    # Les relevés de la veille arrivent sur data.gouv.fr dans la matinée ; le second passage rattrape un retard.
-    - cron: "15 9,15 * * *"
+    # Toutes les 3 heures, hors du début de l'heure où GitHub est le plus chargé : il lance ces tâches avec des
+    # heures de retard et en saute parfois (le 7 décembre 2026, 15 h 15 est parti à 22 h 47, 9 h 15 jamais). Les
+    # relevés de la veille arrivent dans la matinée ; un passage sans rien de nouveau ne publie rien.
+    - cron: "17 */3 * * *"
   # Un nouveau kit est essayé tout de suite.
   push:
     branches: [main]
