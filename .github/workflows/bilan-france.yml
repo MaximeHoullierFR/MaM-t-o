@@ -39,8 +39,8 @@ jobs:
         with:
           node-version: 24
 
-      # La copie publiée jusque-là : le nouveau bilan en garde les années finies, que les fichiers de data.gouv.fr
-      # n'ont plus après janvier (ils ne couvrent que l'année en cours et la précédente).
+      # La copie publiée jusque-là, bilan et relevés : le nouveau bilan en garde les années finies, que les fichiers
+      # de data.gouv.fr n'ont plus après janvier (ils ne couvrent que l'année en cours et la précédente).
       - name: Lire la copie publiée
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -54,59 +54,71 @@ jobs:
           git ls-remote --exit-code --heads origin "$DATA_BRANCH" > /dev/null || status=$?
           if [ "$status" -eq 0 ]; then
             git fetch --quiet --depth 1 origin "$DATA_BRANCH"
-            git show FETCH_HEAD:france-summary.json > "$RUNNER_TEMP/published.json" 2> /dev/null ||
-              rm -f "$RUNNER_TEMP/published.json"
+            mkdir -p "$RUNNER_TEMP/publie"
+            git archive FETCH_HEAD | tar -x -C "$RUNNER_TEMP/publie"
+            if [ -f "$RUNNER_TEMP/publie/france-summary.json" ]; then
+              cp "$RUNNER_TEMP/publie/france-summary.json" "$RUNNER_TEMP/published.json"
+            fi
           elif [ "$status" -ne 2 ]; then
             echo "::error::La branche $DATA_BRANCH n'a pas pu être lue (code $status)."
             exit 1
           fi
 
-      - name: Refaire le bilan depuis data.gouv.fr
+      - name: Refaire le bilan et les relevés depuis data.gouv.fr
         run: |
           set -euo pipefail
           previous=()
           if [ -f "$RUNNER_TEMP/published.json" ]; then previous=(--previous "$RUNNER_TEMP/published.json"); fi
           node outil/bilan-france.mjs --inputs outil/entrees.json "${previous[@]}" \
-            --out "$RUNNER_TEMP/france-summary.json"
+            --out "$RUNNER_TEMP/france-summary.json" --readings "$RUNNER_TEMP/releves"
 
-      - name: Publier sur la branche donnees si le bilan a changé
+      - name: Publier sur la branche donnees si le bilan ou les relevés ont changé
         run: |
           set -euo pipefail
           summary="$RUNNER_TEMP/france-summary.json"
+          readings="$RUNNER_TEMP/releves"
           published="$RUNNER_TEMP/published.json"
           last_day=$(jq -r .lastDay "$summary")
+          files=("$readings"/*.json)
+          readings_to=$(jq -r .to "${files[0]}")
           cd "$RUNNER_TEMP/donnees"
 
-          # On ne republie que si autre chose que la date du calcul a changé, et jamais un bilan qui s'arrête plus tôt.
+          # Jamais un bilan qui s'arrête plus tôt ; et rien si seule la date du calcul a changé.
           if [ -f "$published" ]; then
-            if jq -S 'del(.built)' "$summary" | cmp -s - <(jq -S 'del(.built)' "$published"); then
-              echo "Rien de nouveau : la copie publiée va déjà jusqu'au $last_day."
-              exit 0
-            fi
             published_day=$(jq -r .lastDay "$published")
             if [[ "$last_day" < "$published_day" ]]; then
               echo "::warning::Bilan refait jusqu'au $last_day seulement ; la copie publiée, jusqu'au $published_day, est gardée."
+              exit 0
+            fi
+            if jq -S 'del(.built)' "$summary" | cmp -s - <(jq -S 'del(.built)' "$published") &&
+              diff -rq "$readings" "$RUNNER_TEMP/publie/releves" > /dev/null 2>&1; then
+              echo "Rien de nouveau : bilan jusqu'au $last_day, relevés jusqu'au $readings_to."
               exit 0
             fi
           fi
 
           # Une seule version, sans historique : la branche reste petite.
           cp "$summary" france-summary.json
+          cp -r "$readings" releves
           cat > README.md <<'EOF'
           # Données de Ma Météo
 
-          `france-summary.json` : le bilan de la France et des régions, chaque année depuis 2025 du 1er janvier au
-          dernier jour connu (indicateur thermique national, écart de chaque région à la normale 1991-2020), lu par
-          l'application Ma Météo. Il est refait chaque jour par la tâche de la branche `main` à partir des données
-          climatologiques de base quotidiennes de Météo-France (data.gouv.fr, Licence Ouverte 2.0) ; les années
-          finies sont reprises de la copie d'avant. Ce ne sont pas les chiffres officiels de Météo-France.
+          Lues par l'application Ma Météo, refaites plusieurs fois par jour par la tâche de la branche `main` à
+          partir des données climatologiques de base quotidiennes de Météo-France (data.gouv.fr, Licence Ouverte
+          2.0). Ce ne sont pas les chiffres officiels de Météo-France.
+
+          - `france-summary.json` : le bilan de la France et des régions, chaque année depuis 2025 du 1er janvier au
+            dernier jour connu (indicateur thermique national, écart de chaque région à la normale 1991-2020) ; les
+            années finies sont reprises de la copie d'avant.
+          - `releves/<indicatif>.json` : les relevés quotidiens des 370 derniers jours (minimale, maximale, pluie)
+            de chaque station de la métropole qui a des normales, une valeur douteuse comptant comme manquante.
           EOF
-          git add france-summary.json README.md
+          git add france-summary.json README.md releves
           git -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit --quiet -m "Bilan jusqu'au $last_day"
+            commit --quiet -m "Bilan jusqu'au $last_day, relevés jusqu'au $readings_to"
           git push --quiet --force origin "HEAD:$DATA_BRANCH"
-          echo "Publié : bilan jusqu'au $last_day."
+          echo "Publié : bilan jusqu'au $last_day, relevés de ${#files[@]} stations jusqu'au $readings_to."
 
       # Un bilan qui n'avance plus veut dire que data.gouv.fr ne publie plus ou a changé ses fichiers : la tâche
       # échoue, et GitHub prévient par e-mail.

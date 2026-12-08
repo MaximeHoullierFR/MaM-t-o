@@ -1,6 +1,6 @@
 // Généré par npm run france:kit depuis le dépôt de l'application Ma Météo (scripts/france-kit.ts) : ne pas
 // modifier ici. Usage : node bilan-france.mjs --inputs entrees.json --out bilan.json [--previous publie.json]
-// [--cache dir]
+// [--readings dossier] [--cache dir]
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -383,12 +383,12 @@ function parseDailyFile(text, keep) {
 	}
 	return stations;
 }
-var MS_PER_DAY = 864e5;
+var MS_PER_DAY$1 = 864e5;
 /** Les dates du 1er janvier de `year` à `to` (« AAAA-MM-JJ ») compris, au plus jusqu'au 31 décembre. */
 function datesOf(year, to) {
 	const end = Math.min(Date.UTC(year, 11, 31), Date.parse(`${to}T00:00:00Z`));
 	const dates = [];
-	for (let time = Date.UTC(year, 0, 1); time <= end; time += MS_PER_DAY) dates.push(new Date(time).toISOString().slice(0, 10));
+	for (let time = Date.UTC(year, 0, 1); time <= end; time += MS_PER_DAY$1) dates.push(new Date(time).toISOString().slice(0, 10));
 	return dates;
 }
 var compact = (date) => date.replaceAll("-", "");
@@ -657,30 +657,88 @@ async function summarize(inputs, cache, previous) {
 	const itnGap = mean(itnGaps);
 	return {
 		data,
-		report: `Jusqu'au ${lastDay} : indicateur national ${itnGaps.length} jours, écart moyen ${itnGap >= 0 ? "+" : ""}${itnGap.toFixed(2)} °C ; France ${latestYear.france.temperature} °C, ${latestYear.france.rain} % ; ${days.size} stations` + (kept.length > 0 ? ` ; gardées du bilan d'avant : ${kept.join(", ")}` : "")
+		report: `Jusqu'au ${lastDay} : indicateur national ${itnGaps.length} jours, écart moyen ${itnGap >= 0 ? "+" : ""}${itnGap.toFixed(2)} °C ; France ${latestYear.france.temperature} °C, ${latestYear.france.rain} % ; ${days.size} stations` + (kept.length > 0 ? ` ; gardées du bilan d'avant : ${kept.join(", ")}` : ""),
+		days
 	};
 }
 /** « 20261204 » → « 2026-12-04 ». */
 function iso(date) {
 	return `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
 }
+var MS_PER_DAY = 864e5;
+/**
+* Les relevés de chaque station sur les `count` jours qui finissent au dernier jour des fichiers, dans l'ordre des
+* indicatifs ; une station sans aucune mesure sur la période (fermée) n'en a pas.
+*/
+function stationReadings(days, count = 370) {
+	let last = "";
+	for (const stationDays of days.values()) for (const date of stationDays.keys()) if (date > last) last = date;
+	if (last === "") return [];
+	const end = Date.UTC(Number(last.slice(0, 4)), Number(last.slice(4, 6)) - 1, Number(last.slice(6, 8)));
+	const dates = Array.from({ length: count }, (_, index) => (/* @__PURE__ */ new Date(end - (count - 1 - index) * MS_PER_DAY)).toISOString().slice(0, 10));
+	const keys = dates.map((date) => date.replaceAll("-", ""));
+	const readings = [];
+	for (const [station, stationDays] of [...days].sort(([a], [b]) => a.localeCompare(b))) {
+		const series = (name) => keys.map((key) => stationDays.get(key)?.[name] ?? null);
+		const [tn, tx, rr] = [
+			series("tn"),
+			series("tx"),
+			series("rr")
+		];
+		if (![
+			tn,
+			tx,
+			rr
+		].some((values) => values.some((value) => value !== null))) continue;
+		readings.push({
+			station,
+			from: dates[0],
+			to: dates.at(-1),
+			tn,
+			tx,
+			rr
+		});
+	}
+	return readings;
+}
+/** Écrit un fichier par station dans `dir` ; rend leur nombre et leur poids total, en octets. */
+function writeStationReadings(readings, dir) {
+	mkdirSync(dir, { recursive: true });
+	let bytes = 0;
+	for (const entry of readings) {
+		const text = `${JSON.stringify(entry)}\n`;
+		writeFileSync(join(dir, `${entry.station}.json`), text);
+		bytes += Buffer.byteLength(text);
+	}
+	return {
+		files: readings.length,
+		bytes
+	};
+}
 // scripts/france-kit.ts
 /**
 * Le point d'entrée du kit de la tâche quotidienne : le même calcul que npm run france:summary, mais avec des
 * entrées données en fichier, pour tourner hors de ce dépôt. npm run france:kit l'assemble en un seul fichier
 * JavaScript, sans dépendance, pour le dépôt public. `--previous` donne la copie publiée jusque-là, dont le bilan
-* garde les années finies :
+* garde les années finies ; `--readings` écrit aussi les relevés de chaque station (station-readings.ts) :
 *
-*   node outil/bilan-france.mjs --inputs outil/entrees.json --out bilan.json [--previous publie.json] [--cache dir]
+*   node outil/bilan-france.mjs --inputs outil/entrees.json --out bilan.json [--previous publie.json]
+*     [--readings dossier] [--cache dir]
 */
 var inputs = cliOption("inputs");
 var out = cliOption("out");
 if (!inputs || !out) {
-	console.error("usage : node bilan-france.mjs --inputs entrees.json --out bilan.json [--previous publie.json] [--cache dir]");
+	console.error("usage : node bilan-france.mjs --inputs entrees.json --out bilan.json [--previous publie.json] [--readings dossier] [--cache dir]");
 	process.exit(2);
 }
 var previous = cliOption("previous");
-var { data, report } = await summarize(JSON.parse(readFileSync(inputs, "utf8")), cliOption("cache"), previous === void 0 ? void 0 : JSON.parse(readFileSync(previous, "utf8")));
+var { data, report, days } = await summarize(JSON.parse(readFileSync(inputs, "utf8")), cliOption("cache"), previous === void 0 ? void 0 : JSON.parse(readFileSync(previous, "utf8")));
 writeFileSync(out, `${JSON.stringify(data)}\n`);
 console.log(`${report} ; écrit dans ${out}.`);
+var readingsDir = cliOption("readings");
+if (readingsDir) {
+	const readings = stationReadings(days);
+	const { files, bytes } = writeStationReadings(readings, readingsDir);
+	console.log(`Relevés de ${files} stations, du ${readings[0]?.from} au ${readings[0]?.to}, ${Math.round(bytes / 1024)} Ko, écrits dans ${readingsDir}.`);
+}
 export {};
