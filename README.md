@@ -84,8 +84,8 @@ Il garde chaque carte et chaque fichier de relevés quelques minutes à quelques
 les personnes qui demandent la même zone ou la même station, sans noter qui les a demandés : le développeur ne
 tient aucun journal des demandes ni des adresses IP. Cloudflare reçoit l'adresse IP de l'appareil, comme pour
 toute page web, et la traite selon sa
-[politique de confidentialité](https://www.cloudflare.com/fr-fr/privacypolicy/). Ce même serveur sert la version
-web de l'application.
+[politique de confidentialité](https://www.cloudflare.com/fr-fr/privacypolicy/). La version web de l'application
+est servie, par Cloudflare aussi, à `mameteo.pages.dev`.
 
 ### Météo-France
 
