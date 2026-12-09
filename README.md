@@ -1,6 +1,6 @@
 # Politique de confidentialité
 
-Application « Ma Météo » (Android, et sa version web) · mise à jour le 8 décembre 2026
+Application « Ma Météo » (Android, et sa version web) · mise à jour le 9 décembre 2026
 
 > **En bref :** l'application n'a ni compte, ni publicité, ni mesure d'audience. Pour afficher la météo, elle
 > demande les prévisions à Open-Meteo et le fond des cartes à l'IGN, directement, avec le lieu choisi (ses
@@ -76,6 +76,9 @@ Il reçoit :
 - pour la carte de pluie, la zone affichée : la France entière, ou une région de quelques centaines de
   kilomètres dont le centre est arrondi au quart de degré (une maille d'une trentaine de kilomètres), et non le
   lieu choisi ;
+- pour la pluie des deux prochaines heures, sur l'écran Prévisions, ce même point arrondi : le serveur renvoie la
+  prévision de tout le carré d'un quart de degré qui l'entoure, et l'application y lit elle-même celle du lieu
+  choisi ;
 - pour les relevés, l'identifiant de la station de Météo-France la plus proche du lieu (à moins de 25 km), et
   la période voulue : les heures déjà écoulées du jour (une fois par heure au plus), et, si GitHub ne les a pas,
   les 12 derniers mois (une fois par jour au plus).
@@ -90,7 +93,7 @@ est servie, par Cloudflare aussi, à `mameteo.pages.dev`.
 ### Météo-France
 
 `public-api.meteofrance.fr` n'est plus appelé par l'appareil depuis la version 0.4.8 : le serveur de l'application lui transmet la zone de
-la carte de pluie et l'identifiant de la station, sans l'adresse IP de l'appareil ni rien d'autre
+la carte de pluie, le carré de la pluie des deux prochaines heures et l'identifiant de la station, sans l'adresse IP de l'appareil ni rien d'autre
 ([politique de confidentialité de Météo-France](https://meteofrance.com/politique-de-confidentialite)).
 
 ### GitHub
