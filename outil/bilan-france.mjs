@@ -500,13 +500,14 @@ async function fetchOk(url) {
 }
 /**
 * Les fichiers quotidiens de chaque département de la métropole et de la Corse, par numéro : le plus récent, ou
-* celui de la période `period` (« 1950-2024 »).
+* celui de la période `period` (« 1950-2024 »), de la sorte `kind`.
 */
-async function departmentFiles(period) {
+async function departmentFiles(period, kind = "RR-T-Vent") {
 	const dataset = await (await fetchOk(DATASET)).json();
 	const files = /* @__PURE__ */ new Map();
+	const title = new RegExp(`^QUOT_departement_(\\d\\d)_periode_((\\d{4})-(\\d{4}))_${kind}$`);
 	for (const resource of dataset.resources) {
-		const match = /^QUOT_departement_(\d\d)_periode_((\d{4})-(\d{4}))_RR-T-Vent$/.exec(resource.title);
+		const match = title.exec(resource.title);
 		if (!match || Number(match[1]) > 95) continue;
 		if (period !== void 0 && match[2] !== period) continue;
 		const end = Number(match[4]);
@@ -655,10 +656,20 @@ async function summarize(inputs, cache, previous) {
 	const latestDates = datesOf(latestYear.year, lastDay);
 	const itnGaps = latestYear.itn.flatMap((value, index) => value === null ? [] : [value - model.normals[dayOfYear(latestDates[index])]]);
 	const itnGap = mean(itnGaps);
+	const report = `Jusqu'au ${lastDay} : indicateur national ${itnGaps.length} jours, écart moyen ${itnGap >= 0 ? "+" : ""}${itnGap.toFixed(2)} °C ; France ${latestYear.france.temperature} °C, ${latestYear.france.rain} % ; ${days.size} stations` + (kept.length > 0 ? ` ; gardées du bilan d'avant : ${kept.join(", ")}` : "");
+	const locate = (id) => {
+		const row = model.rowOf.get(id);
+		return row ? {
+			name: row[1],
+			latitude: row[2],
+			longitude: row[3]
+		} : null;
+	};
 	return {
 		data,
-		report: `Jusqu'au ${lastDay} : indicateur national ${itnGaps.length} jours, écart moyen ${itnGap >= 0 ? "+" : ""}${itnGap.toFixed(2)} °C ; France ${latestYear.france.temperature} °C, ${latestYear.france.rain} % ; ${days.size} stations` + (kept.length > 0 ? ` ; gardées du bilan d'avant : ${kept.join(", ")}` : ""),
-		days
+		report,
+		days,
+		locate
 	};
 }
 /** « 20261204 » → « 2026-12-04 ». */
@@ -666,17 +677,103 @@ function iso(date) {
 	return `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
 }
 var MS_PER_DAY = 864e5;
+/** « AMBERIEU », « 01089001 » → « Amberieu (01) », comme les noms des fiches climatologiques. */
+function sunStationName(raw, id) {
+	return `${raw.trim().replace(/_/g, " ").replace(/\s+/g, " ").toLocaleLowerCase("fr-FR").replace(/(^|[\s'(-])(\p{L})/gu, (_, before, letter) => before + letter.toLocaleUpperCase("fr-FR"))} (${id.slice(0, 2)})`;
+}
+/**
+* Les stations d'un fichier « autres paramètres » qui ont mesuré l'insolation depuis le jour `since` (« AAAAMMJJ »),
+* une valeur douteuse (code qualité 2) comptant comme manquante. `named` donne le nom de la fiche s'il y en a une.
+*/
+function parseSunFile(text, since, named = () => null) {
+	const lines = text.split(/\r?\n/);
+	const head = (lines[0] ?? "").trim().split(";");
+	const at = (name) => {
+		const index = head.indexOf(name);
+		if (index < 0) throw new Error(`colonne ${name} absente du fichier des autres paramètres`);
+		return index;
+	};
+	const [id, name, latitude, longitude, date, inst, quality] = [
+		"NUM_POSTE",
+		"NOM_USUEL",
+		"LAT",
+		"LON",
+		"AAAAMMJJ",
+		"INST",
+		"QINST"
+	].map(at);
+	const stations = /* @__PURE__ */ new Map();
+	for (const line of lines.slice(1)) {
+		const cells = line.split(";");
+		const day = cells[date] ?? "";
+		const value = cells[inst]?.trim() ?? "";
+		if (day < since || value === "" || cells[quality] === "2") continue;
+		const station = cells[id];
+		let entry = stations.get(station);
+		if (!entry) {
+			entry = {
+				place: {
+					name: named(station) ?? sunStationName(cells[name] ?? station, station),
+					latitude: Number(cells[latitude]),
+					longitude: Number(cells[longitude])
+				},
+				minutes: /* @__PURE__ */ new Map()
+			};
+			stations.set(station, entry);
+		}
+		entry.minutes.set(day, Number(value));
+	}
+	return [...stations].map(([station, { place, minutes }]) => ({
+		id: station,
+		...place,
+		minutes
+	}));
+}
+/**
+* Les stations qui mesurent l'insolation, de tous les départements de la métropole et de la Corse (environ
+* 17 Mo à télécharger, gardés dans `cache` s'il est donné), depuis le jour `since`.
+*/
+async function sunStations(since, cache, named) {
+	const stations = [];
+	for (const [department, url] of await departmentFiles(void 0, "autres-parametres")) {
+		const bytes = await cachedBytes(url, cache, `A_${department}.csv.gz`);
+		stations.push(...parseSunFile(gunzipSync(bytes).toString("utf8"), since, named));
+	}
+	return stations;
+}
+/** La distance de deux points, en km (assez juste à ces distances). */
+function distanceKm(a, b) {
+	const radians = Math.PI / 180;
+	const x = (b.longitude - a.longitude) * radians * Math.cos((a.latitude + b.latitude) / 2 * radians);
+	const y = (b.latitude - a.latitude) * radians;
+	return 6371 * Math.hypot(x, y);
+}
+/** La station qui mesure le soleil la plus proche de `place`, à SUN_MAX_KM au plus, ou null. */
+function nearestSunStation(place, stations) {
+	let best = null;
+	let bestKm = 50;
+	for (const station of stations) {
+		const km = distanceKm(place, station);
+		if (km <= bestKm) {
+			best = station;
+			bestKm = km;
+		}
+	}
+	return best;
+}
 /**
 * Les relevés de chaque station sur les `count` jours qui finissent au dernier jour des fichiers, dans l'ordre des
-* indicatifs ; une station sans aucune mesure sur la période (fermée) n'en a pas.
+* indicatifs ; une station sans aucune mesure sur la période (fermée) n'en a pas. Avec `sun`, chacune a aussi les
+* minutes de soleil de la station la plus proche qui les mesure, si elle en a sur la période.
 */
-function stationReadings(days, count = 370) {
+function stationReadings(days, count = 370, sun = null) {
 	let last = "";
 	for (const stationDays of days.values()) for (const date of stationDays.keys()) if (date > last) last = date;
 	if (last === "") return [];
 	const end = Date.UTC(Number(last.slice(0, 4)), Number(last.slice(4, 6)) - 1, Number(last.slice(6, 8)));
 	const dates = Array.from({ length: count }, (_, index) => (/* @__PURE__ */ new Date(end - (count - 1 - index) * MS_PER_DAY)).toISOString().slice(0, 10));
 	const keys = dates.map((date) => date.replaceAll("-", ""));
+	const sunny = sun ? sun.stations.filter((station) => keys.some((key) => station.minutes.has(key))) : [];
 	const readings = [];
 	for (const [station, stationDays] of [...days].sort(([a], [b]) => a.localeCompare(b))) {
 		const series = (name) => keys.map((key) => stationDays.get(key)?.[name] ?? null);
@@ -690,14 +787,26 @@ function stationReadings(days, count = 370) {
 			tx,
 			rr
 		].some((values) => values.some((value) => value !== null))) continue;
-		readings.push({
+		const entry = {
 			station,
 			from: dates[0],
 			to: dates.at(-1),
 			tn,
 			tx,
 			rr
-		});
+		};
+		const place = sun?.locate(station) ?? null;
+		const near = place ? nearestSunStation(place, sunny) : null;
+		readings.push(near ? {
+			...entry,
+			sun: {
+				station: near.id,
+				name: near.name,
+				latitude: near.latitude,
+				longitude: near.longitude,
+				minutes: keys.map((key) => near.minutes.get(key) ?? null)
+			}
+		} : entry);
 	}
 	return readings;
 }
@@ -720,7 +829,8 @@ function writeStationReadings(readings, dir) {
 * Le point d'entrée du kit de la tâche quotidienne : le même calcul que npm run france:summary, mais avec des
 * entrées données en fichier, pour tourner hors de ce dépôt. npm run france:kit l'assemble en un seul fichier
 * JavaScript, sans dépendance, pour le dépôt public. `--previous` donne la copie publiée jusque-là, dont le bilan
-* garde les années finies ; `--readings` écrit aussi les relevés de chaque station (station-readings.ts) :
+* garde les années finies ; `--readings` écrit aussi les relevés de chaque station, avec le soleil de la plus proche
+* qui le mesure (station-readings.ts) :
 *
 *   node outil/bilan-france.mjs --inputs outil/entrees.json --out bilan.json [--previous publie.json]
 *     [--readings dossier] [--cache dir]
@@ -732,13 +842,19 @@ if (!inputs || !out) {
 	process.exit(2);
 }
 var previous = cliOption("previous");
-var { data, report, days } = await summarize(JSON.parse(readFileSync(inputs, "utf8")), cliOption("cache"), previous === void 0 ? void 0 : JSON.parse(readFileSync(previous, "utf8")));
+var cache = cliOption("cache");
+var { data, report, days, locate } = await summarize(JSON.parse(readFileSync(inputs, "utf8")), cache, previous === void 0 ? void 0 : JSON.parse(readFileSync(previous, "utf8")));
 writeFileSync(out, `${JSON.stringify(data)}\n`);
 console.log(`${report} ; écrit dans ${out}.`);
 var readingsDir = cliOption("readings");
 if (readingsDir) {
-	const readings = stationReadings(days);
+	const stations = await sunStations((/* @__PURE__ */ new Date(Date.now() - 32832e6)).toISOString().slice(0, 10).replaceAll("-", ""), cache, (id) => locate(id)?.name ?? null);
+	const readings = stationReadings(days, 370, {
+		stations,
+		locate
+	});
 	const { files, bytes } = writeStationReadings(readings, readingsDir);
-	console.log(`Relevés de ${files} stations, du ${readings[0]?.from} au ${readings[0]?.to}, ${Math.round(bytes / 1024)} Ko, écrits dans ${readingsDir}.`);
+	const withSun = readings.filter((entry) => entry.sun).length;
+	console.log(`Relevés de ${files} stations, du ${readings[0]?.from} au ${readings[0]?.to}, ${Math.round(bytes / 1024)} Ko, écrits dans ${readingsDir} ; soleil de ${stations.length} stations, donné à ${withSun}.`);
 }
 export {};

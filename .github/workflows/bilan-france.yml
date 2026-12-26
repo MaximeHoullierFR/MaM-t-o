@@ -111,7 +111,8 @@ jobs:
             dernier jour connu (indicateur thermique national, écart de chaque région à la normale 1991-2020) ; les
             années finies sont reprises de la copie d'avant.
           - `releves/<indicatif>.json` : les relevés quotidiens des 370 derniers jours (minimale, maximale, pluie)
-            de chaque station de la métropole qui a des normales, une valeur douteuse comptant comme manquante.
+            de chaque station de la métropole qui a des normales, une valeur douteuse comptant comme manquante, et
+            les minutes de soleil (l'insolation) de la station la plus proche qui les mesure, à 50 km au plus.
           EOF
           git add france-summary.json README.md releves
           git -c user.name="github-actions[bot]" \

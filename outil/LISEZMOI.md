@@ -13,5 +13,6 @@ sur 30 stations du même poids, et l'écart de chaque région à la normale depu
 surface. Les fichiers de data.gouv.fr ne couvrent que l'année en cours et la précédente : chaque jour, le bilan
 reprend de la copie publiée (`--previous`) les années finies qu'ils n'ont plus, et les garde ainsi depuis 2025.
 La tâche publie aussi les relevés des 370 derniers jours de chaque station (`--readings`, dossier `releves/`), que
-l'application lit au lieu de les commander à l'API de Météo-France.
+l'application lit au lieu de les commander à l'API de Météo-France, avec les minutes de soleil de la station la plus
+proche qui les mesure (fichiers « autres paramètres », 170 stations), à 50 km au plus.
 Données : Météo-France, data.gouv.fr, Licence Ouverte 2.0. Ce ne sont pas les chiffres officiels de Météo-France.
